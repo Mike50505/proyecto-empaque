@@ -1,3 +1,4 @@
+from .diameters import format_diameter
 import json
 import uuid
 from datetime import date
@@ -73,7 +74,7 @@ def catalog(request):
     s.require(request.user,'consult')
     state=IntegrationState.objects.filter(name='universo').first()
     programs=Program.objects.filter(**({} if roles(request.user)['plan'] else {'published':True}))
-    parts=[{**part,'universe_customer':part['customer'],'customer':client_group(part['customer'])} for part in Part.objects.order_by('number').values()]
+    parts=[{**part,'diameter':format_diameter(part['diameter']),'universe_customer':part['customer'],'customer':client_group(part['customer'])} for part in Part.objects.order_by('number').values()]
     program_rows=[{**program,'client':client_group(program['client'])} for program in programs.values()]
     work_weeks=[]
     return Response({'clients':list(CLIENT_GROUPS),'part_clients':list(CLIENT_GROUPS),'current_year':timezone.localdate().year,'groups':list(BalanceGroup.objects.values()),'employees':list(Employee.objects.filter(active=True).values()),'shifts':list(Shift.objects.values()),'parts':parts,'programs':program_rows,'work_weeks':work_weeks,'integration':{'last_sync':state.last_sync if state else None,'error':state.error if state else '', 'local_parts':Part.objects.count()},'today':str(timezone.localdate())})
@@ -379,9 +380,9 @@ def export(request):
     if 'order_state' in request.query_params and not request.query_params.get('snapshot'):
         keys=['client','scope','year','week','reference','part','diameter','quantity','packed','pending_release','applied','packing_pending','pending','credit']
         headers=['Cliente','Destino','Año','Semana de trabajo','Folio de orden','Número de parte','Diámetro','Programado','Empacado','Por liberar','Aplicado','Por empacar','Pendiente por cumplir','Excedente']
-        return xlsx_response([headers]+[[r[k] for k in keys] for r in data['rows']],'ordenes-empaque')
+        return xlsx_response([headers]+[[format_diameter(r[k]) if k=='diameter' else r[k] for k in keys] for r in data['rows']],'ordenes-empaque')
     keys=['group','client','scope','year','week','reference','part','diameter','original','quantity','applied','pending','credit','A','B']
-    return xlsx_response([['Grupo','Cliente','Ámbito','Año','Semana de trabajo','Renglón','Número de parte','Diámetro','Original','Vigente','Aplicado','Pendiente','Excedente','A del día','B del día']]+[[r[k] for k in keys] for r in data['rows']],'balance-empaques')
+    return xlsx_response([['Grupo','Cliente','Ámbito','Año','Semana de trabajo','Renglón','Número de parte','Diámetro','Original','Vigente','Aplicado','Pendiente','Excedente','A del día','B del día']]+[[format_diameter(r[k]) if k=='diameter' else r[k] for k in keys] for r in data['rows']],'balance-empaques')
 
 @api_view(['GET'])
 @never_cache

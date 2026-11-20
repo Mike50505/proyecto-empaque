@@ -10,6 +10,8 @@ La compatibilidad exige la misma identidad de pieza, cliente y destino. El créd
 
 Cada orden muestra cliente/destino, pieza, diámetro, semana de compromiso, programado, empacado, por liberar, pendiente de cumplir y cumplimiento aplicado. Bajo Empacado se indica lo que falta empacar. Los excedentes se muestran por separado. El botón Capturar y la revisión de demanda dependen de los permisos; los borradores se pueden consultar por Planeación, pero no permiten capturar.
 
+Los diámetros decimales se presentan como fracciones exactas y simplificadas: `0.875` → `7/8`, `0.3125` → `5/16` y `1.125` → `1 1/8`. Se conservan las etiquetas del catálogo y las unidades, sin redondear ni convertir milímetros a pulgadas. El mismo formato se usa en el catálogo, excedentes y Excel, incluidos los cortes históricos descargados. La búsqueda admite tanto la fracción mostrada como el decimal original. Los valores almacenados en piezas y órdenes no se modifican.
+
 Ejemplo: programa 300, captura física 200 sin liberar: empacado 200, por liberar 200, por empacar 100 y pendiente de cumplir 300. Si se liberan y aplican las 200 piezas, el pendiente de cumplir baja a 100. «Por liberar» suma capturas vigentes sin liberación, no resta empacado menos aplicado, porque esa resta confundiría excedentes o asignaciones entre órdenes.
 
 La vista conserva filtros de cliente, destino, semana, semanas anteriores, prioridad, estado y publicación. Los resúmenes y la exportación Excel usan el mismo alcance. El selector de año solo aparece cuando existen varios años consultables; los programas nuevos siguen usando automáticamente el año actual. Los estados son: todas, por empacar, por liberar, pendientes de cumplir, completadas y con excedente.

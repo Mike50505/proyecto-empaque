@@ -1,3 +1,4 @@
+from .diameters import format_diameter, diameter_search_terms
 import hashlib
 import json
 import uuid
@@ -277,7 +278,11 @@ def demand_queryset(user, params, working=False, include_archived=False):
         if params.get('view')=='operational' and params.get('year'):
             qs=qs.filter(program__starts_on__lte=date.fromisocalendar(int(params['year']),int(params['week']),1))
         else: qs=qs.filter(program__week=params['week'])
-    if params.get('search'): qs=qs.filter(Q(part__number__icontains=params['search']) | Q(part__diameter__icontains=params['search']))
+    if params.get('search'):
+        search=Q(part__number__icontains=params['search'])
+        for term in diameter_search_terms(params['search']):
+            search |= Q(part__diameter__icontains=term) | Q(attributes_snapshot__diameter__icontains=term)
+        qs=qs.filter(search)
     return qs
 
 @transaction.atomic
@@ -306,7 +311,7 @@ def balance(user, params):
         n=applied_map.get(line.pk,0)
         shift_totals=shifts.get(line.pk,{})
         credit=credits.get(line.pk,0)
-        rows.append({'catalog_error':catalog_error,'id':line.pk,'program':line.program_id,'reference':line.reference,'group':line.program.group.name,'group_id':line.program.group_id,'client':client_group(line.program.client),'scope':line.program.scope,'year':line.program.year,'week':line.program.week,'part':line.attributes_snapshot.get('number',line.part.number),'diameter':line.attributes_snapshot.get('diameter',line.part.diameter),'original':line.original,'quantity':line.quantity,'applied':n,'pending':max(line.quantity-n,0),'credit':credit,'A':shift_totals.get('A',0),'B':shift_totals.get('B',0),'priority':line.priority,'published':line.program.published,'due_on':str(line.due_on) if line.due_on else None})
+        rows.append({'catalog_error':catalog_error,'id':line.pk,'program':line.program_id,'reference':line.reference,'group':line.program.group.name,'group_id':line.program.group_id,'client':client_group(line.program.client),'scope':line.program.scope,'year':line.program.year,'week':line.program.week,'part':line.attributes_snapshot.get('number',line.part.number),'diameter':format_diameter(line.attributes_snapshot.get('diameter',line.part.diameter)),'original':line.original,'quantity':line.quantity,'applied':n,'pending':max(line.quantity-n,0),'credit':credit,'A':shift_totals.get('A',0),'B':shift_totals.get('B',0),'priority':line.priority,'published':line.program.published,'due_on':str(line.due_on) if line.due_on else None})
     quantity=sum(r['quantity'] for r in rows); done=sum(r['applied'] for r in rows)
     lines_by_id={line.pk:line for line in lines}
     for row in rows:

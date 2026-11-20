@@ -7,6 +7,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from .models import Capture, OpeningBalance, Demand, ClosedPeriod
 from .client_groups import client_group
+from .diameters import format_diameter
 from . import services as s
 
 
@@ -28,7 +29,7 @@ def inventory(actor, params):
             'source': source.pk, 'kind': 'Saldo inicial' if opening else 'Captura',
             'demand': line.pk, 'reference': line.reference,
             'part': line.attributes_snapshot.get('number', line.part.number),
-            'diameter': line.attributes_snapshot.get('diameter', line.part.diameter),
+            'diameter': format_diameter(line.attributes_snapshot.get('diameter', line.part.diameter)),
             'client': client_group(line.program.client), 'scope': line.program.scope,
             'year': line.program.year, 'week': line.program.week,
             'quantity': quantity, 'archived': line.archived,
