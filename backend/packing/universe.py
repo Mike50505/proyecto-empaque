@@ -10,6 +10,9 @@ from rest_framework.exceptions import ValidationError
 from .models import Part, IntegrationState
 from .services import lock_ledger
 
+class ResyncRequired(Exception):
+    """Universo invalidó el cursor (p. ej. cambió el permiso de muestras)."""
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs): return None
 
@@ -23,7 +26,12 @@ def fetch(path):
         request=Request(base+path, headers={'Authorization':'Bearer '+token,'Accept':'application/json','User-Agent':'Empaques-MESA/1.0'})
         with build_opener(NoRedirect).open(request,timeout=30) as response:
             return json.loads(response.read(10*1024*1024))
-    except HTTPError as exc: raise ValidationError(f'Universo respondió HTTP {exc.code}; el catálogo local sigue disponible.')
+    except HTTPError as exc:
+        if exc.code==409:
+            try: body=json.loads(exc.read(64*1024) or b'{}')
+            except (ValueError,OSError): body={}
+            if isinstance(body,dict) and body.get('code')=='resync_required': raise ResyncRequired()
+        raise ValidationError(f'Universo respondió HTTP {exc.code}; el catálogo local sigue disponible.')
     except (URLError,ValueError,TimeoutError): raise ValidationError('Universo no disponible o respuesta inválida; se conserva el catálogo local.')
 
 def upsert(item):
@@ -33,7 +41,24 @@ def upsert(item):
     if 'destination' in item: defaults['scope']=item['destination'] or ''
     Part.objects.update_or_create(universe_id=str(item['id']),defaults=defaults)
 
+def retire(part):
+    part.provisional=True
+    part.attributes={**(part.attributes or {}),'active':False,'excluded':True}
+    part.synced_at=timezone.now()
+    part.save(update_fields=['provisional','attributes','synced_at'])
+
 def sync(full=False):
+    try: return _sync(full)
+    except ResyncRequired:
+        if not full:
+            # El cursor anterior ya no es válido: se reconstruye el catálogo completo.
+            try: return _sync(True)
+            except ResyncRequired: pass
+    state,_=IntegrationState.objects.get_or_create(name='universo')
+    state.error='Universo pidió reconstruir el catálogo y rechazó la reconstrucción.'; state.save(update_fields=['error'])
+    raise ValidationError(state.error+' Revisa la integración de Empaques en Universo.')
+
+def _sync(full=False):
     state,_=IntegrationState.objects.get_or_create(name='universo')
     try:
         catalogs=fetch('/api/v1/catalogs/')
@@ -41,14 +66,19 @@ def sync(full=False):
         destination_names={str(item['id']):item['name'] for item in catalogs['destinations']}
         if full or not state.cursor:
             initial=fetch('/api/v1/bootstrap/')
-            page=1
+            page=1;seen=set()
             while True:
                 result=fetch('/api/v1/parts/?'+urlencode({'page':page,'page_size':200}))
                 with transaction.atomic():
                     lock_ledger()
-                    for item in result['results']: upsert(item)
+                    for item in result['results']: upsert(item);seen.add(str(item['id']))
                 if not result.get('next'): break
                 page+=1
+            with transaction.atomic():
+                lock_ledger()
+                # Lo que Universo ya no muestra a esta integración (p. ej. muestras)
+                # se retira del catálogo usable; se conserva para el historial.
+                for part in Part.objects.filter(universe_id__isnull=False,provisional=False).exclude(universe_id__in=seen): retire(part)
             state.cursor=initial['changes_cursor']; state.save(update_fields=['cursor'])
         while True:
             result=fetch('/api/v1/changes/?'+urlencode({'cursor':state.cursor,'limit':200}))

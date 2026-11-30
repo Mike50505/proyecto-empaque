@@ -143,6 +143,33 @@ class PartCustomerValidation(TestCase):
         self.assertEqual(resolve_part(self.part.number,'RHEEM TRANSFERENCIA').pk,other.pk)
         with self.assertRaises(ValidationError): resolve_part(self.part.number,'RHEEM TRANSFERENCIA',self.part.pk)
 
+    def test_universe_resync_required_rebuilds_catalog_and_retires_hidden_parts(self):
+        IntegrationState.objects.create(name='universo',cursor='old')
+        hidden=Part.objects.create(number='SAMPLE-1',customer='LENNOX 1',universe_id=str(uuid.uuid4()),provisional=False,attributes={'active':True})
+        calls=[]
+        def fetch(path):
+            calls.append(path)
+            if path=='/api/v1/catalogs/':return {'customers':[],'destinations':[]}
+            if path.startswith('/api/v1/changes/') and 'cursor=old' in path:raise universe.ResyncRequired()
+            if path=='/api/v1/bootstrap/':return {'changes_cursor':'fresh'}
+            if path.startswith('/api/v1/parts/?'):return {'results':[{'id':self.part.universe_id,'part_number':self.part.number,'customer':'LENNOX 1','destination':'','active':True}],'next':None}
+            if path.startswith('/api/v1/changes/'):return {'results':[],'next_cursor':'fresh2','has_more':False}
+            raise AssertionError(path)
+        with patch('packing.universe.fetch',side_effect=fetch):universe.sync()
+        self.assertIn('/api/v1/bootstrap/',calls)
+        state=IntegrationState.objects.get(name='universo');self.assertEqual(state.cursor,'fresh2');self.assertEqual(state.error,'')
+        hidden.refresh_from_db();self.assertTrue(hidden.provisional);self.assertFalse(hidden.attributes['active'])
+        self.part.refresh_from_db();self.assertFalse(self.part.provisional)
+
+    def test_universe_resync_rejected_twice_reports_a_clear_error(self):
+        IntegrationState.objects.create(name='universo',cursor='old')
+        def fetch(path):
+            if path=='/api/v1/catalogs/':return {'customers':[],'destinations':[]}
+            raise universe.ResyncRequired()
+        with patch('packing.universe.fetch',side_effect=fetch):
+            with self.assertRaises(ValidationError):universe.sync()
+        self.assertIn('reconstruir',IntegrationState.objects.get(name='universo').error)
+
     def test_universe_change_customer_ids_refresh_the_customer_name(self):
         IntegrationState.objects.create(name='universo',cursor='old')
         def fetch(path):
