@@ -40,6 +40,27 @@ def operational_identity(raw,client):
 
 def watermark(): return Audit.objects.order_by('-id').values_list('id',flat=True).first() or 0
 
+def semantic_signature(rows):
+    """Identity of the business operation, independent of XLSX formatting/metadata."""
+    values=[]
+    for row in rows:
+        values.append((
+            str(row.get('client','')).strip().casefold(),
+            str(row.get('scope','')).strip().casefold(),
+            int(row.get('year') or 0), int(row.get('week') or 0),
+            str(row.get('part','')).strip().upper(), int(row.get('quantity') or 0),
+        ))
+    return tuple(sorted(values))
+
+def repeated_applied_imports(rows, exclude_pk=None):
+    signature=semantic_signature(rows)
+    if not signature:return []
+    matches=[]
+    for old in ImportBatch.objects.filter(mode='new',applied=True).exclude(pk=exclude_pk).order_by('id'):
+        if semantic_signature(old.preview.get('rows',[]))==signature:
+            matches.append({'id':old.pk,'created_at':old.created_at,'actor':old.actor.get_username()})
+    return matches
+
 def inspect(content, mapping, mode):
     if len(content)>15*1024*1024: raise ValidationError('Archivo mayor a 15 MB.')
     try:
@@ -192,9 +213,10 @@ def inspect(content, mapping, mode):
                 issue('Ya existen varias órdenes de este número en el programa semanal; consolídalas antes de importar.',str(r))
             elif matches:
                 found=matches[0]
-                record.update(duplicate_existing=True,existing_demand=found.pk,current_quantity=found.quantity,quantity_after=found.quantity+quantity if mapping.get('duplicate_action','sum')=='sum' else quantity)
+                record.update(duplicate_existing=True,archived_existing=found.archived,existing_demand=found.pk,current_quantity=found.quantity,quantity_after=found.quantity+quantity if mapping.get('duplicate_action')=='sum' else quantity)
+                if found.archived: issue('La orden coincidente está retirada y no se puede importar como nueva. Restáurala desde Programas antes de cargar cantidades.',str(r))
             if record.get('duplicate_in_file') or record.get('duplicate_existing'):
-                action=mapping.get('duplicate_action','sum')
+                action=mapping.get('duplicate_action','')
                 if action not in ['sum','replace']:
                     issue('Elige si deseas sumar o sustituir la cantidad del número que ya existe.',str(r))
                 else: record['duplicate_action']=action
@@ -231,6 +253,16 @@ def preview(actor, file, mode, mapping):
     if mode=='new': mapping={**mapping,'program_year':timezone.localdate().year}
     data=inspect(content,mapping,mode)
     mapping=data['mapping']
+    repeats=repeated_applied_imports(data.get('rows',[])) if mode=='new' else []
+    if repeats:
+        data['repeat_imports']=repeats
+        ids=', '.join(f"#{item['id']}" for item in repeats)
+        acknowledged=mapping.get('allow_repeat_import') is True
+        data['issues'].append({
+            'severity':'warning' if acknowledged else 'blocking',
+            'message':(f'Confirmaste repetir una carga ya aplicada ({ids}); al confirmar se volverán a procesar sus cantidades.'
+                       if acknowledged else f'Esta carga tiene las mismas órdenes y cantidades que los lotes ya aplicados {ids}. No se aplicará otra vez. Si necesitas repetirla intencionalmente, marca la casilla de confirmación y vuelve a revisar.'),
+        })
     old=ImportBatch.objects.filter(digest=digest,mode=mode,mapping=mapping).first()
     if not old and mode=='new':
         legacy_mapping={key:value for key,value in mapping.items() if key!='program_year'}
@@ -261,9 +293,13 @@ def commit(actor, pk, publish=False):
     if batch.mode=='new' and any(row['year']!=timezone.localdate().year for row in data['rows']):
         raise ValidationError('Cambió el año desde la revisión. Vuelve a revisar el archivo para asignar el año actual.')
     if watermark()!=data['watermark']: raise ValidationError('El estado cambió desde la previsualización; vuelve a calcularla antes de confirmar.')
+    repeats=repeated_applied_imports(data.get('rows',[]),exclude_pk=batch.pk) if batch.mode=='new' else []
+    if repeats and batch.mapping.get('allow_repeat_import') is not True:
+        ids=', '.join(f"#{item['id']}" for item in repeats)
+        raise ValidationError(f'Esta carga ya se aplicó en {ids}. No se volverá a sumar; genera una revisión nueva y confirma explícitamente la repetición si es intencional.')
     reason=batch.mapping.get('reason','')
     if not reason.strip(): raise ValidationError('Indica el motivo/decisión de Planeación.')
-    differences=[]
+    differences=[]; changes=[]
     program_ids=set()
     if batch.mode=='history':
         batch.applied=True; batch.save(); audit(actor,'import_history',batch,reason); return batch
@@ -290,21 +326,26 @@ def commit(actor, pk, publish=False):
         existing_line=line is not None
         if batch.mode=='new' and line and line.part_id!=part.id: raise ValidationError('El número de parte existente no coincide con el archivo.')
         if batch.mode in ['revision','reconcile'] and not line: raise ValidationError('Renglón no encontrado en programa; revisa identidad y referencia.')
+        created_line=False
         if not line:
             line=Demand.objects.create(program=program,part=part,reference=row['reference'],original=row['quantity'],quantity=row['quantity'],attributes_snapshot={'number':part.number,'diameter':part.diameter,'attributes':part.attributes,'source':row['evidence']})
+            created_line=True
             if batch.mode=='new':
                 line.reference=f'ORD-{program.year}-{line.pk:06d}'
                 line.save(update_fields=['reference'])
                 row['reference']=line.reference
         if line.part_id!=part.id: raise ValidationError('La pieza no coincide con la identidad del renglón existente.')
+        before=0 if created_line else line.quantity
+        change_action='create' if created_line else 'unchanged'
         if batch.mode=='new' and not resolved and existing_line:
-            action=batch.mapping.get('duplicate_action','sum')
+            action=batch.mapping.get('duplicate_action','')
             if action not in ['sum','replace']: raise ValidationError('Elige si deseas sumar o sustituir la cantidad repetida y vuelve a revisar el Excel.')
             target=line.quantity+row['quantity'] if action=='sum' else row['quantity']
             revise(actor,line.pk,target,reason)
             line.original=line.original+row['quantity'] if action=='sum' else row['quantity']
             line.save(update_fields=['original'])
             row['reference']=line.reference
+            change_action=action
         elif batch.mode=='revision': revise(actor,line.pk,row['quantity'],reason)
         elif batch.mode=='opening':
             if Capture.objects.filter(target=line).exists() or line.allocations.exists() or OpeningBalance.objects.filter(demand=line).exists(): raise ValidationError('El saldo inicial exige un renglón sin operación ni saldo previo.')
@@ -324,10 +365,12 @@ def commit(actor, pk, publish=False):
                 if not match: raise ValidationError('El corte seleccionado no contiene el renglón.')
                 official=match['quantity']-match['applied']-match['credit']
             differences.append({'demand':line.pk,'excel':row['signed_balance'],'calculated':official,'difference':row['signed_balance']-official,'explanation':reason})
+        if batch.mode=='revision': change_action='revision'
+        changes.append({'demand':line.pk,'reference':line.reference,'part':part.number,'client':program.client,'scope':program.scope,'year':program.year,'week':program.week,'before':before,'after':line.quantity,'action':change_action})
     data['reconciliation']=differences
     data['program_ids']=sorted(program_ids)
     batch.preview=data; batch.applied=True; batch.save()
-    audit(actor,'import_'+batch.mode,batch,reason,totals=data['totals'],differences=differences)
+    audit(actor,'import_'+batch.mode,batch,reason,totals=data['totals'],differences=differences,changes=changes,repeat_of=[item['id'] for item in repeats])
     if publish: publish_batch(actor,batch)
     return batch
 
@@ -363,4 +406,9 @@ def result(batch):
         elif not batch.mapping.get('program_id'):
             references={program_ref(row) for row in batch.preview.get('rows',[])}
             missing=sorted(references-set(Program.objects.filter(reference__in=references).values_list('reference',flat=True)))
-    return {'id':batch.pk,'mode':batch.mode,'applied':batch.applied,'preview':batch.preview,'programs':programs,'missing_programs':missing,'visible_in_capture':bool(programs) and not missing and all(p['published'] for p in programs)}
+    event=Audit.objects.filter(kind='import_'+batch.mode,object_id=str(batch.pk)).order_by('-id').first() if batch.applied else None
+    changes=event.data.get('changes',[]) if event else []
+    if batch.applied and not changes:
+        changes=[{'reference':row.get('reference',''),'part':row.get('part',''),'client':row.get('client',''),'scope':row.get('scope',''),'year':row.get('year'),'week':row.get('week'),'before':row.get('current_quantity',0),'after':row.get('quantity_after',row.get('quantity',0)),'action':row.get('duplicate_action') or ('sum' if row.get('duplicate_existing') else 'create')} for row in batch.preview.get('rows',[])]
+    history={'actor':event.actor.get_username(),'created_at':event.created_at,'reason':event.reason,'changes':changes,'repeat_of':event.data.get('repeat_of',[])} if event else None
+    return {'id':batch.pk,'mode':batch.mode,'applied':batch.applied,'preview':batch.preview,'programs':programs,'missing_programs':missing,'visible_in_capture':bool(programs) and not missing and all(p['published'] for p in programs),'history':history}
