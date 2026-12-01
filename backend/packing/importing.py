@@ -2,12 +2,14 @@ import hashlib
 import json
 import re
 import unicodedata
+import uuid
 import zipfile
 from io import BytesIO
 from datetime import date
 from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string
 from django.db import transaction
+from django.db.models import Count, Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from .models import *
@@ -55,10 +57,22 @@ def semantic_signature(rows):
 def repeated_applied_imports(rows, exclude_pk=None):
     signature=semantic_signature(rows)
     if not signature:return []
+    program_refs={program_ref(row) for row in rows}
+    active_keys={
+        (ref,part.upper())
+        for ref,part in Demand.objects.filter(
+            program__reference__in=program_refs,archived=False
+        ).values_list('program__reference','part__number')
+    }
     matches=[]
     for old in ImportBatch.objects.filter(mode='new',applied=True).exclude(pk=exclude_pk).order_by('id'):
         if semantic_signature(old.preview.get('rows',[]))==signature:
-            matches.append({'id':old.pk,'created_at':old.created_at,'actor':old.actor.get_username()})
+            # A prior batch is a true duplicate only while at least one of its
+            # matching orders is active. If its orders were archived, importing
+            # them again is a new order set, not a repeat of active demand.
+            active_match=any((program_ref(row),str(row.get('part','')).upper()) in active_keys for row in rows)
+            if active_match:
+                matches.append({'id':old.pk,'created_at':old.created_at,'actor':old.actor.get_username()})
     return matches
 
 def inspect(content, mapping, mode):
@@ -208,20 +222,27 @@ def inspect(content, mapping, mode):
                 record['duplicate_in_file']=True
                 record['duplicate_source_row']=seen_parts[part_key]
             else: seen_parts[part_key]=r
-            matches=list(Demand.objects.filter(program=p,part=selected).order_by('id')) if p else []
+            all_matches=list(Demand.objects.filter(program=p,part=selected).order_by('id')) if p else []
+            matches=[line for line in all_matches if not line.archived]
+            archived_matches=[line for line in all_matches if line.archived]
+            if archived_matches:
+                record['archived_existing']=True
+                record['archived_references']=[line.reference for line in archived_matches]
+                record['archived_demand_ids']=[line.pk for line in archived_matches]
             if len(matches)>1:
                 issue('Ya existen varias órdenes de este número en el programa semanal; consolídalas antes de importar.',str(r))
             elif matches:
                 found=matches[0]
-                record.update(duplicate_existing=True,archived_existing=found.archived,existing_demand=found.pk,current_quantity=found.quantity,quantity_after=found.quantity+quantity if mapping.get('duplicate_action')=='sum' else quantity)
-                if found.archived: issue('La orden coincidente está retirada y no se puede importar como nueva. Restáurala desde Programas antes de cargar cantidades.',str(r))
+                record.update(duplicate_existing=True,existing_demand=found.pk,current_quantity=found.quantity,quantity_after=found.quantity+quantity if mapping.get('duplicate_action')=='sum' else quantity)
             if record.get('duplicate_in_file') or record.get('duplicate_existing'):
                 action=mapping.get('duplicate_action','')
                 if action not in ['sum','replace']:
                     issue('Elige si deseas sumar o sustituir la cantidad del número que ya existe.',str(r))
                 else: record['duplicate_action']=action
         resolved=mapping.get('line_resolutions',{}).get(str(r))
-        existing=(Demand.objects.filter(program=p,pk=resolved).first() if resolved else Demand.objects.filter(program=p,reference=reference).first()) if p else None
+        existing_query=Demand.objects.filter(program=p)
+        if mode=='new': existing_query=existing_query.filter(archived=False)
+        existing=(existing_query.filter(pk=resolved).first() if resolved else existing_query.filter(reference=reference).first()) if p else None
         if existing:
             from .services import available
             credit=sum(available(c) for c in Capture.objects.filter(target=existing,released=True,voided=False))+sum(available(o) for o in OpeningBalance.objects.filter(demand=existing))
@@ -253,6 +274,13 @@ def preview(actor, file, mode, mapping):
     if mode=='new': mapping={**mapping,'program_year':timezone.localdate().year}
     data=inspect(content,mapping,mode)
     mapping=data['mapping']
+    archived_ids={pk for row in data.get('rows',[]) for pk in row.get('archived_demand_ids',[])} if mode=='new' else set()
+    if archived_ids:
+        # Keep a separate operation identity from the original file import so
+        # an archived order set can be imported again without overwriting its history.
+        epoch=Audit.objects.filter(kind='delete_demand',object_id__in=[str(pk) for pk in archived_ids]).order_by('-id').values_list('id',flat=True).first() or 0
+        mapping={**mapping,'archived_reimport_epoch':epoch}
+        data['mapping']=mapping
     repeats=repeated_applied_imports(data.get('rows',[])) if mode=='new' else []
     if repeats:
         data['repeat_imports']=repeats
@@ -318,9 +346,11 @@ def commit(actor, pk, publish=False):
         part=Part.objects.get(pk=row['part_id'])
         validate_part_customer(part,row['client'])
         resolved=batch.mapping.get('line_resolutions',{}).get(str(row['row']))
-        line=Demand.objects.filter(program=program,pk=resolved).first() if resolved else Demand.objects.filter(program=program,reference=row['reference']).first()
+        line_query=Demand.objects.filter(program=program)
+        if batch.mode=='new': line_query=line_query.filter(archived=False)
+        line=line_query.filter(pk=resolved).first() if resolved else line_query.filter(reference=row['reference']).first()
         if batch.mode=='new' and not line:
-            matching=list(Demand.objects.select_for_update().filter(program=program,part=part).order_by('id'))
+            matching=list(Demand.objects.select_for_update().filter(program=program,part=part,archived=False).order_by('id'))
             if len(matching)>1: raise ValidationError('El programa tiene varias Ã³rdenes con este nÃºmero. ConsolÃ­dalas antes de importar.')
             line=matching[0] if matching else None
         existing_line=line is not None
@@ -328,7 +358,7 @@ def commit(actor, pk, publish=False):
         if batch.mode in ['revision','reconcile'] and not line: raise ValidationError('Renglón no encontrado en programa; revisa identidad y referencia.')
         created_line=False
         if not line:
-            line=Demand.objects.create(program=program,part=part,reference=row['reference'],original=row['quantity'],quantity=row['quantity'],attributes_snapshot={'number':part.number,'diameter':part.diameter,'attributes':part.attributes,'source':row['evidence']})
+            line=Demand.objects.create(program=program,part=part,reference='PENDING-'+uuid.uuid4().hex,original=row['quantity'],quantity=row['quantity'],attributes_snapshot={'number':part.number,'diameter':part.diameter,'attributes':part.attributes,'source':row['evidence']})
             created_line=True
             if batch.mode=='new':
                 line.reference=f'ORD-{program.year}-{line.pk:06d}'
@@ -390,6 +420,7 @@ def publish_batch(actor,batch):
     programs=list(batch_programs(batch).select_related('group'))
     if not programs:raise ValidationError('No hay programas guardados para publicar.')
     for program in programs:
+        if not program.lines.filter(archived=False).exists(): raise ValidationError('El programa solo conserva órdenes archivadas. Revisa una nueva carga para crear órdenes activas.')
         validate_program(program)
         if not program.group.active:raise ValidationError('El grupo está desactivado para publicaciones.')
         if not program.published:
@@ -397,7 +428,10 @@ def publish_batch(actor,batch):
             audit(actor,'publication',program,'Publicación desde importación revisada',batch=batch.pk,published=True)
 
 def result(batch):
-    programs=list(batch_programs(batch).values('id','client','scope','year','week','published','group_id','group__name'))
+    programs=list(batch_programs(batch).annotate(
+        active_orders=Count('lines',filter=Q(lines__archived=False)),
+        archived_orders=Count('lines',filter=Q(lines__archived=True)),
+    ).values('id','client','scope','year','week','published','group_id','group__name','active_orders','archived_orders'))
     missing=[]
     if batch.applied and batch.mode in ['new','opening']:
         expected=batch.preview.get('program_ids')
@@ -411,4 +445,5 @@ def result(batch):
     if batch.applied and not changes:
         changes=[{'reference':row.get('reference',''),'part':row.get('part',''),'client':row.get('client',''),'scope':row.get('scope',''),'year':row.get('year'),'week':row.get('week'),'before':row.get('current_quantity',0),'after':row.get('quantity_after',row.get('quantity',0)),'action':row.get('duplicate_action') or ('sum' if row.get('duplicate_existing') else 'create')} for row in batch.preview.get('rows',[])]
     history={'actor':event.actor.get_username(),'created_at':event.created_at,'reason':event.reason,'changes':changes,'repeat_of':event.data.get('repeat_of',[])} if event else None
-    return {'id':batch.pk,'mode':batch.mode,'applied':batch.applied,'preview':batch.preview,'programs':programs,'missing_programs':missing,'visible_in_capture':bool(programs) and not missing and all(p['published'] for p in programs),'history':history}
+    visible=bool(programs) and not missing and all(p['published'] and p['active_orders']>0 for p in programs)
+    return {'id':batch.pk,'mode':batch.mode,'mapping':batch.mapping,'applied':batch.applied,'preview':batch.preview,'programs':programs,'missing_programs':missing,'visible_in_capture':visible,'history':history}

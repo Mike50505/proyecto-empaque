@@ -30,6 +30,29 @@ def review(program):
 
 
 @transaction.atomic
+def restore_archived(actor, pk, reason):
+    require(actor,'plan');lock_ledger();check_open(timezone.localdate())
+    if not isinstance(reason,str) or not reason.strip():
+        raise ValidationError('Indica el motivo para restaurar las órdenes.')
+    program=Program.objects.select_for_update().get(pk=pk)
+    orders=list(program.lines.select_for_update().filter(archived=True).select_related('part').order_by('id'))
+    if not orders:
+        raise ValidationError('El programa no tiene órdenes retiradas para restaurar.')
+    conflicts=[line.part.number for line in orders if program.lines.filter(part_id=line.part_id,archived=False).exists()]
+    if conflicts:
+        sample=', '.join(dict.fromkeys(conflicts[:5]))
+        raise ValidationError(f'No se pueden restaurar órdenes que ya tienen un folio activo ({sample}). La versión archivada se conserva en el historial.')
+    restored=[{'id':line.pk,'reference':line.reference,'part':line.part.number,'quantity':line.quantity,'captures':Capture.objects.filter(target=line).count()} for line in orders]
+    for line in orders:
+        line.archived=False
+        line.save(update_fields=['archived'])
+    program.version+=1
+    program.save(update_fields=['version'])
+    audit(actor,'restore_demands',program,reason.strip(),orders=restored)
+    return {'program':program.pk,'restored':len(restored),'published':program.published}
+
+
+@transaction.atomic
 def inspect(actor,pk):
     require(actor,'plan');lock_ledger()
     return review(Program.objects.select_for_update().get(pk=pk))
